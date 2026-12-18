@@ -1,20 +1,21 @@
 from __future__ import annotations
 
-import argparse
 import math
 import os
+import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
-import pygame
+from PIL import Image, ImageDraw, ImageFont
+import streamlit as st
 
 
 WIDTH, HEIGHT = 1080, 1920
-VIDEO_SCALE = 4 / 3
+WEB_SCALE = 0.5  # 540x960 (Streamlit Cloud-এর RAM ও স্পিডের জন্য অপ্টিমাইজড)
 FPS = 30
-VIDEO_FOLDER = "video"
 LOOP_SECONDS = 11.0
 START_ANGLE = 30.0
 BACKGROUND = (5, 5, 5)
@@ -77,7 +78,6 @@ HUD_SIZE = 25
 HUD_MARGIN = 56
 HUD_COLOR = (190, 190, 190)
 HUD_DIM = (130, 130, 130)
-FONT_NAMES = "consolas,jetbrainsmono,couriernew,dejavusansmono,menlo,monospace"
 
 
 EMPTY_M, LILY_M, STAMEN_M, ROSE_M, LEAF_M, PAPER_M, RIBBON_M, WING_M, DEW_M = range(9)
@@ -626,23 +626,20 @@ class Intro:
         fly = np.flatnonzero((p > 0) & (p < 1))
         return fly, p[fly]
 
-    def draw(self, canvas: pygame.Surface, fly: np.ndarray, progress: np.ndarray,
+    def draw(self, canvas: np.ndarray, fly: np.ndarray, progress: np.ndarray,
              target: np.ndarray, color: np.ndarray) -> None:
         p = progress[:, None]
         ease = smoothstep(0.0, 1.0, p)
         xy = self.start[fly] * (1 - ease) + target * ease + self.drift[fly] * np.sin(math.pi * p)
         x, y = np.rint(xy).astype(np.int64).T
         shade = mix(color, rgb(DUST_COLOR), 0.85 * (1.0 - p[:, 0]) ** 1.5)
-        shade = np.clip(shade, 0, 255).astype(np.uint32)
-        packed = (shade[:, 0] << 16) | (shade[:, 1] << 8) | shade[:, 2]
+        shade = np.clip(shade, 0, 255).astype(np.uint8)
         dot = max(1, round(INTRO_DOT_SIZE * self.size[0] / WIDTH))
         ok = (x >= 0) & (y >= 0) & (x < self.size[0] - dot) & (y < self.size[1] - dot)
-        x, y, packed = x[ok], y[ok], packed[ok]
-        pixels = pygame.surfarray.pixels2d(canvas)
+        x, y, shade = x[ok], y[ok], shade[ok]
         for dx in range(dot):
             for dy in range(dot):
-                pixels[x + dx, y + dy] = packed
-        del pixels
+                canvas[y + dy, x + dx] = shade
 
 
 class Scene:
@@ -727,7 +724,7 @@ class Scene:
         share = np.minimum(1.0, 0.85 * self.detail * grain * (zoom / CLOSEUP_ZOOM) ** 2)
         ranges = [np.arange(self.chunk_start[i], self.chunk_start[i] + math.ceil(self.chunk_count[i] * share[i]))
                   for i in np.flatnonzero(seen)]
-        return np.concatenate(ranges)
+        return np.concatenate(ranges) if ranges else np.empty(0, np.int64)
 
     def _gather(self, ids: np.ndarray, fixed: np.ndarray, petals, stamens, fly: np.ndarray | None,
                 curves, turn: np.ndarray) -> np.ndarray:
@@ -869,43 +866,81 @@ class Scene:
         return 1.0 - OUTLINE * smoothstep(0.10, 0.50, filled - closest)
 
 
-def load_font(size: int, bold: bool = False) -> pygame.font.Font:
-    return pygame.font.Font(pygame.font.match_font(FONT_NAMES, bold=bold), size)
+def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeMonoBold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-B.ttf",
+            "C:/Windows/Fonts/consolab.ttf",
+            "C:/Windows/Fonts/courbd.ttf",
+            "DejaVuSansMono-Bold.ttf",
+            "consolab.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+            "C:/Windows/Fonts/cour.ttf",
+            "DejaVuSansMono.ttf",
+            "consola.ttf",
+        ]
+    )
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 class Painter:
     def __init__(self, width: int, height: int):
         self.k = width / WIDTH
         self.size = (width, height)
-        self.canvas = pygame.Surface(self.size, 0, 32)
+        self.bg_rgb = np.array(BACKGROUND, dtype=np.uint8)
         size = max(8, round(CHAR_SIZE * self.k))
         font = load_font(size, BOLD)
-        self.cell_w = font.size("0")[0]
+        if hasattr(font, "getlength"):
+            self.cell_w = max(4, round(font.getlength("0")))
+        else:
+            bbox = font.getbbox("0")
+            self.cell_w = max(4, bbox[2] - bbox[0])
         self.cell_h = max(1, round(size * LINE_HEIGHT))
         self.hud_font = load_font(max(11, round(HUD_SIZE * self.k)))
         self.scene = Scene(width, height, self.cell_w, self.cell_h)
-        self.grid_size = (self.scene.cols * self.cell_w, self.scene.rows * self.cell_h)
-        self.mask = pygame.Surface(self.grid_size, 0, 32)
+        self.grid_w = self.scene.cols * self.cell_w
+        self.grid_h = self.scene.rows * self.cell_h
         self._build_atlas(font)
 
-    def _build_atlas(self, font: pygame.font.Font) -> None:
+    def _build_atlas(self, font: ImageFont.ImageFont) -> None:
         chars = sorted(set("".join(t for group in TOKENS for t in group)))
         self.blank = chars.index(" ")
-        self.atlas = np.zeros((len(chars), self.cell_w, self.cell_h), np.uint32)
+        self.atlas = np.zeros((len(chars), self.cell_h, self.cell_w), np.uint16)
+        if hasattr(font, "getmetrics"):
+            ascent, descent = font.getmetrics()
+            y_off = (self.cell_h - (ascent + descent)) // 2
+        else:
+            y_off = 0
         for i, ch in enumerate(chars):
-            cell = pygame.Surface((self.cell_w, self.cell_h), 0, 32)
-            glyph = font.render(ch, True, (255, 255, 255))
-            cell.blit(glyph, (0, (self.cell_h - glyph.get_height()) // 2))
-            ink = pygame.surfarray.array3d(cell)[:, :, 0] / 255.0
-            gray = np.rint(255 * (CELL_FILL + (1 - CELL_FILL) * ink)).astype(np.uint32)
-            self.atlas[i] = gray * 0x010101
+            cell = Image.new("L", (self.cell_w, self.cell_h), 0)
+            ImageDraw.Draw(cell).text((0, y_off), ch, fill=255, font=font)
+            ink = np.asarray(cell, dtype=np.float32) / 255.0
+            self.atlas[i] = np.rint(255.0 * (CELL_FILL + (1.0 - CELL_FILL) * ink)).astype(np.uint16)
         flat = [t for group in TOKENS for t in group]
         self.token_len = np.array([len(t) for t in flat])
         self.tokens = np.zeros((len(flat), max(self.token_len)), np.int64)
         for i, text in enumerate(flat):
             self.tokens[i, :len(text)] = [chars.index(c) for c in text]
 
-    def draw(self, seconds: float) -> pygame.Surface:
+    def draw(self, seconds: float) -> np.ndarray:
         phase = TAU * ((seconds - INTRO_SECONDS) / LOOP_SECONDS % 1.0)
         t = seconds / INTRO_SECONDS if INTRO_SECONDS > 0 else 1.0
         color, material, angle, bloom, dots = self.scene.render(phase, t)
@@ -915,189 +950,152 @@ class Painter:
         char = self.tokens[token, (cols + 5 * rows) % self.token_len[token]]
         char[light < 6] = self.blank
 
-        pixels = self.atlas[char.T].transpose(0, 2, 1, 3).reshape(self.grid_size)
-        pygame.surfarray.blit_array(self.mask, pixels)
-        tint = pygame.surfarray.make_surface(color.astype(np.uint8).transpose(1, 0, 2))
-        tint = pygame.transform.scale(tint, self.grid_size).convert(self.mask)
-        self.mask.blit(tint, (0, 0), special_flags=pygame.BLEND_RGB_MULT)
-        self.canvas.fill(BACKGROUND)
-        self.canvas.blit(self.mask, (0, 0), special_flags=pygame.BLEND_RGB_MAX)
-        if dots is not None:
-            self.scene.intro.draw(self.canvas, *dots)
-        self._draw_hud(angle, bloom, int((char != self.blank).sum()))
-        return self.canvas
+        mask_gray = self.atlas[char]
+        tint = color.astype(np.uint16)[:, :, None, None, :]
+        masked = ((mask_gray[..., None] * tint) // 255).astype(np.uint8)
+        masked = masked.transpose(0, 2, 1, 3, 4).reshape(self.grid_h, self.grid_w, 3)
 
-    def _draw_hud(self, angle: float, bloom: float, letters: int) -> None:
+        w, h = self.size
+        canvas = np.maximum(masked[:h, :w], self.bg_rgb)
+        if dots is not None:
+            self.scene.intro.draw(canvas, *dots)
+
+        img = Image.fromarray(canvas, mode="RGB")
+        self._draw_hud(img, angle, bloom, int((char != self.blank).sum()))
+        return np.asarray(img)
+
+    def _draw_hud(self, img: Image.Image, angle: float, bloom: float, letters: int) -> None:
+        draw = ImageDraw.Draw(img)
         font, margin = self.hud_font, round(HUD_MARGIN * self.k)
-        line = round(font.get_linesize() * 1.25)
-        lines = ((USERNAME, HUD_COLOR),
-                 (f"rotation {angle % 360:06.2f}°   bloom {bloom:4.0%}", HUD_DIM),
-                 (f"letters {letters:,}", HUD_DIM))
+        if hasattr(font, "getmetrics"):
+            ascent, descent = font.getmetrics()
+            linesize = ascent + descent
+        else:
+            linesize = max(12, round(HUD_SIZE * self.k))
+        line = round(linesize * 1.25)
+        lines = (
+            (USERNAME, HUD_COLOR),
+            (f"rotation {angle % 360:06.2f}°   bloom {bloom:4.0%}", HUD_DIM),
+            (f"letters {letters:,}", HUD_DIM),
+        )
         top = self.size[1] - margin - line * len(lines)
         for i, (s, color) in enumerate(lines):
-            self.canvas.blit(font.render(s, True, color), (margin, top + i * line))
+            draw.text((margin, top + i * line), s, fill=color, font=font)
 
 
-class Exporter:
-    MODES = {
-        "lossless": ("libx264rgb", "rgb24", ["-qp", "0", "-preset", "veryfast"]),
-        "social": ("libx264", "yuv420p",
-                   ["-crf", "14", "-preset", "medium", "-movflags", "+faststart"]),
-    }
+@st.cache_resource
+def _render_lock() -> threading.Lock:
+    return threading.Lock()
 
-    def __init__(self, mode: str):
+
+@st.cache_resource
+def _live_painter(width: int, height: int) -> Painter:
+    return Painter(width, height)
+
+
+def _get_or_render_video(width: int, height: int) -> bytes | None:
+    try:
         import imageio.v2 as imageio
-        codec, pixfmt, params = self.MODES[mode]
-        self.total = round((INTRO_SECONDS + LOOP_SECONDS) * FPS)
-        self.index = 0
-        script = Path(__file__).resolve()
-        suffix = "" if mode == "social" else f"_{mode}"
-        folder = script.parents[1] / VIDEO_FOLDER
-        folder.mkdir(exist_ok=True)
-        self.path = folder / f"{script.stem}{suffix}.mp4"
-        self.temp = self.path.with_suffix(".part.mp4")
-        self.writer = imageio.get_writer(str(self.temp), fps=FPS, codec=codec, quality=None,
-                                         pixelformat=pixfmt, macro_block_size=2,
-                                         ffmpeg_params=params)
-
-    def step(self, painter: Painter) -> bool:
-        canvas = painter.draw(self.index / FPS)
-        self.writer.append_data(pygame.surfarray.array3d(canvas).swapaxes(0, 1).copy())
-        self.index += 1
-        if self.index < self.total:
-            return False
-        self.writer.close()
-        self.temp.replace(self.path)
-        return True
-
-    def cancel(self) -> None:
-        self.writer.close()
-        self.temp.unlink(missing_ok=True)
-
-
-def start_export(mode: str) -> Exporter | None:
-    try:
-        return Exporter(mode)
     except ImportError:
-        print('Video kaydı için: py -m pip install "imageio[ffmpeg]"')
-    except (OSError, RuntimeError) as err:
-        print(f"Kayıt başlatılamadı: {err}")
-    return None
+        return None
 
+    out_path = Path(tempfile.gettempdir()) / f"lily_bouquet_{width}x{height}.mp4"
+    if out_path.exists() and out_path.stat().st_size > 10_000:
+        return out_path.read_bytes()
 
-def open_window(width: int, height: int) -> pygame.Surface:
-    desk_w, desk_h = pygame.display.get_desktop_sizes()[0]
-    fit = min(1.0, desk_w * 0.95 / width, desk_h * 0.88 / height)
-    return pygame.display.set_mode((round(width * fit), round(height * fit)), pygame.RESIZABLE)
+    with _render_lock():
+        if out_path.exists() and out_path.stat().st_size > 10_000:
+            return out_path.read_bytes()
 
-
-def fit_size(window: pygame.Surface, width: int, height: int) -> tuple[int, int]:
-    w, h = window.get_size()
-    fit = min(w / width, h / height)
-    return max(160, round(width * fit)), max(284, round(height * fit))
-
-
-def present(window: pygame.Surface, canvas: pygame.Surface, size: tuple[int, int]) -> None:
-    if canvas.get_size() != size:
-        canvas = pygame.transform.smoothscale(canvas, size)
-    w, h = window.get_size()
-    window.fill(BACKGROUND)
-    window.blit(canvas, ((w - size[0]) // 2, (h - size[1]) // 2))
-    pygame.display.flip()
-
-
-def run_interactive(width: int, height: int) -> None:
-    window = open_window(width, height)
-    title = Path(__file__).name
-    pygame.display.set_caption(title)
-    painter = Painter(*fit_size(window, width, height))
-    export_painter: Painter | None = None
-    clock = pygame.time.Clock()
-    seconds, paused = 0.0, False
-    exporter: Exporter | None = None
-    clock.tick()
-
-    while True:
-        for event in pygame.event.get():
-            escape = event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
-            if event.type == pygame.QUIT or (escape and exporter is None):
-                if exporter:
-                    exporter.cancel()
-                return
-            if event.type != pygame.KEYDOWN:
-                continue
-            if escape:
-                exporter.cancel()
-                exporter = None
-                pygame.display.set_caption(f"{title} - kayıt iptal edildi")
-            elif exporter is None:
-                if event.key == pygame.K_SPACE:
-                    paused = not paused
-                elif event.key == pygame.K_r:
-                    seconds = 0.0
-                elif event.key == pygame.K_s:
-                    exporter = start_export("social" if event.mod & pygame.KMOD_SHIFT else "lossless")
-                    if exporter is None:
-                        pygame.display.set_caption(f"{title} - kayıt başlatılamadı (terminale bakın)")
-
-        size = fit_size(window, width, height)
-        if exporter:
-            export_painter = export_painter or Painter(width, height)
-            done = exporter.step(export_painter)
-            pygame.display.set_caption(f"{title} - kayıt {exporter.index}/{exporter.total}")
-            if done:
-                print(f"Kaydedildi: {exporter.path}")
-                pygame.display.set_caption(f"{title} - kaydedildi: {exporter.path.name}")
-                exporter = None
-            present(window, export_painter.canvas, size)
-            clock.tick()
-            continue
-
-        dt = min(clock.tick(FPS) / 1000.0, 0.1)
-        if not paused:
-            seconds += dt
-        if painter.size != size:
-            painter = Painter(*size)
-        started = time.perf_counter()
-        canvas = painter.draw(seconds)
-        painter.scene.adapt(time.perf_counter() - started)
-        present(window, canvas, size)
-
-
-def run_export(width: int, height: int, mode: str) -> None:
-    pygame.display.set_mode((1, 1), pygame.HIDDEN)
-    exporter = start_export(mode)
-    if exporter is None:
-        raise SystemExit(1)
-    try:
+        total = round((INTRO_SECONDS + LOOP_SECONDS) * FPS)
+        temp_path = out_path.with_suffix(".part.mp4")
+        progress = st.progress(0.0, text="Preparing lily bouquet...")
         painter = Painter(width, height)
-        while not exporter.step(painter):
-            print(f"\rkare {exporter.index}/{exporter.total}", end="", flush=True)
-    except BaseException:
-        exporter.cancel()
-        raise
-    print(f"\nKaydedildi: {exporter.path}")
+        writer = None
+        try:
+            writer = imageio.get_writer(
+                str(temp_path),
+                fps=FPS,
+                codec="libx264",
+                quality=None,
+                pixelformat="yuv420p",
+                macro_block_size=2,
+                ffmpeg_params=["-crf", "16", "-preset", "fast", "-movflags", "+faststart"],
+            )
+            for i in range(total):
+                writer.append_data(painter.draw(i / FPS))
+                if i % 6 == 0 or i == total - 1:
+                    progress.progress((i + 1) / total, text=f"Rendering bouquet... {i + 1}/{total}")
+            writer.close()
+            writer = None
+            temp_path.replace(out_path)
+        except Exception:
+            if writer is not None:
+                writer.close()
+            temp_path.unlink(missing_ok=True)
+            return None
+        finally:
+            painter.scene.pool.shutdown(wait=False)
+            progress.empty()
+
+    return out_path.read_bytes()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Dönen lilyum buketi ve mavi kelebek")
-    parser.add_argument("--scale", type=float, default=VIDEO_SCALE, help="tuval ölçeği (2 = 4K)")
-    parser.add_argument("--export", choices=tuple(Exporter.MODES), help="tam döngüyü kaydet ve çık")
-    args = parser.parse_args()
-    if not 0.2 <= args.scale <= 4.0:
-        parser.error("--scale 0.2 ile 4 arasında olmalı")
-    width, height = (2 * round(v * args.scale / 2) for v in (WIDTH, HEIGHT))
+def run_streamlit() -> None:
+    st.set_page_config(page_title="Lily Bouquet", layout="centered", initial_sidebar_state="collapsed")
+    st.markdown(
+        """
+        <style>
+        .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+            background-color: #050505 !important;
+        }
+        #MainMenu, footer, [data-testid="stToolbar"] {
+            visibility: hidden;
+        }
+        .block-container {
+            padding-top: 0.4rem !important;
+            padding-bottom: 0.4rem !important;
+            max-width: 520px !important;
+        }
+        video, [data-testid="stImage"] img {
+            max-height: 92vh !important;
+            width: auto !important;
+            margin: 0 auto !important;
+            display: block !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    os.environ.setdefault("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2")
-    pygame.init()
-    try:
-        if args.export:
-            run_export(width, height, args.export)
-        else:
-            run_interactive(width, height)
-    finally:
-        pygame.quit()
+    width = 2 * round(WIDTH * WEB_SCALE / 2)
+    height = 2 * round(HEIGHT * WEB_SCALE / 2)
+
+    video_bytes = _get_or_render_video(width, height)
+    if video_bytes is not None:
+        try:
+            st.video(video_bytes, format="video/mp4", autoplay=True, loop=True, muted=True)
+        except TypeError:
+            st.video(video_bytes, format="video/mp4")
+        return
+
+    # Fallback: imageio না থাকলে সরাসরি লাইভ রেন্ডার হয়ে চলবে
+    painter = _live_painter(width, height)
+    slot = st.empty()
+    seconds = 0.0
+    last = time.perf_counter()
+    while True:
+        now = time.perf_counter()
+        dt = min(now - last, 0.1)
+        last = now
+        started = time.perf_counter()
+        frame = painter.draw(seconds)
+        painter.scene.adapt(time.perf_counter() - started)
+        slot.image(frame)
+        seconds += dt
+        if seconds >= INTRO_SECONDS + LOOP_SECONDS:
+            seconds = INTRO_SECONDS + ((seconds - INTRO_SECONDS) % LOOP_SECONDS)
 
 
 if __name__ == "__main__":
-    main()
+    run_streamlit()
