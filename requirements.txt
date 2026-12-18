@@ -1,2 +1,6 @@
 streamlit
 pandas
+streamlit
+numpy
+pillow
+imageio[ffmpeg]
